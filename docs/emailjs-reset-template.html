@@ -1,0 +1,26 @@
+<!-- Paste this into EmailJS > Email Templates > your template > "Edit Content" > Code editor.
+     It only uses {{to_name}}, {{reset_link}}, {{expires_in}} and {{app_name}} (double braces = HTML-escaped, safe). -->
+<div style="margin:0;padding:30px 15px;background:#0b0b0d;font-family:Arial,Helvetica,sans-serif;">
+  <div style="max-width:520px;margin:0 auto;padding:35px;background:#141417;border-radius:16px;color:#f6f5f3;">
+    <h2 style="color:#ff6a2b;margin:0 0 20px;font-size:22px;">{{app_name}}</h2>
+
+    <h1 style="font-size:25px;margin:0 0 16px;">Reset your password</h1>
+
+    <p style="color:#c4c4cc;line-height:1.7;margin:0 0 12px;">Hello {{to_name}},</p>
+    <p style="color:#c4c4cc;line-height:1.7;margin:0 0 12px;">
+      We received a request to reset your {{app_name}} password. Click the button below to choose a new one.
+    </p>
+
+    <a href="{{reset_link}}"
+       style="display:inline-block;margin:18px 0;padding:14px 26px;background:#ff6a2b;color:#120700;text-decoration:none;font-weight:bold;border-radius:999px;">
+      Reset password
+    </a>
+
+    <p style="color:#9a9ba5;font-size:13px;line-height:1.6;margin:0 0 8px;">
+      This link expires in {{expires_in}} and can be used once. If you didn't ask for this, you can ignore this email and your password will stay the same.
+    </p>
+    <p style="color:#9a9ba5;font-size:12px;line-height:1.6;margin:0;word-break:break-all;">
+      Button not working? Copy this link into your browser:<br>{{reset_link}}
+    </p>
+  </div>
+</div>
