@@ -29,16 +29,25 @@ const RESET_COOLDOWN_MS = 60 * 1000;       // at most one reset email per accoun
 // COOKIE CONFIGURATION
 // ============================================
 
+const isProd = process.env.NODE_ENV === "production";
+
+// Frontend (vercel.app) and backend (onrender.com) are different sites, so in
+// production the cookies must be SameSite=None + Secure or the browser drops them.
 const cookieOptions = {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    secure: isProd,
+    sameSite: isProd ? "none" : "lax",
     path: "/",
 };
 
+const REFRESH_COOKIE_MAX_AGE = 7 * 24 * 60 * 60 * 1000; // 7 days (match REFRESH_TOKEN_EXPIRY)
+
 export const setAuthCookies = (res, accessToken, refreshToken) => {
     res.cookie("accessToken", accessToken, cookieOptions);
-    res.cookie("refreshToken", refreshToken, cookieOptions);
+    res.cookie("refreshToken", refreshToken, {
+        ...cookieOptions,
+        maxAge: REFRESH_COOKIE_MAX_AGE,
+    });
 };
 
 
@@ -567,7 +576,7 @@ export const changePassword = asyncHandler(async (req, res) => {
 
 
 // ============================================
-// RENDER PASSWORD UPDATED PAGE
+// GET CURRENT USER
 // ============================================
 
 export const getMe = (req, res) => {
@@ -585,6 +594,11 @@ export const getMe = (req, res) => {
     });
 
 };
+
+
+// ============================================
+// RENDER PASSWORD UPDATED PAGE
+// ============================================
 
 export const renderPasswordUpdated = (req, res) => {
 

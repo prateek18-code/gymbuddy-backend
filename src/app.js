@@ -13,11 +13,12 @@ import errorMiddleware from "./middlewares/error.middleware.js";
 
 const app = express();
 
-app.set("trust proxy", 1);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-app.set("trust proxy", process.env.TRUST_PROXY === "true" ? 1 : false);
+// Render runs the app behind a proxy, so trust it (needed for secure cookies,
+// req.protocol and correct client IPs in the rate limiter)
+app.set("trust proxy", 1);
 app.set("view engine", "ejs");
 app.set("views", path.join(__dirname, "views"));
 
