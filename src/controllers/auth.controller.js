@@ -31,12 +31,12 @@ const RESET_COOLDOWN_MS = 60 * 1000;       // at most one reset email per accoun
 
 const isProd = process.env.NODE_ENV === "production";
 
-// The browser talks to the API through the Vercel proxy (/api/...), so these cookies
-// belong to the frontend's own site (first-party) and work in every browser.
+// Frontend (vercel.app) and backend (onrender.com) are different sites, so in
+// production the cookies must be SameSite=None + Secure or the browser drops them.
 const cookieOptions = {
     httpOnly: true,
     secure: isProd,
-    sameSite: "lax",
+    sameSite: isProd ? "none" : "lax",
     path: "/",
 };
 
@@ -593,30 +593,6 @@ export const getMe = (req, res) => {
         },
     });
 
-};
-
-
-// ============================================
-// SOCKET TOKEN
-// ============================================
-
-// Short-lived token for the socket.io handshake. The socket server lives on a different
-// host than the page, so the browser does not send the auth cookie there. The frontend
-// fetches this token through the same-origin /api proxy (cookie works) and passes it in
-// the handshake `auth` payload. Signed with a different secret than access tokens so it
-// can never be used as an access token on the REST API.
-export const getSocketToken = (req, res) => {
-
-    const token = jwt.sign(
-        { id: req.user._id.toString(), purpose: "socket" },
-        `${process.env.ACCESS_TOKEN_SECRET}:socket`,
-        { expiresIn: "2m" }
-    );
-
-    return res.status(200).json({
-        success: true,
-        data: { token },
-    });
 };
 
 
