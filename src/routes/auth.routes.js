@@ -12,6 +12,7 @@ import {
   renderResetPassword,
   renderPasswordUpdated,
   getMe,
+  getSocketToken,
 } from "../controllers/auth.controller.js";
 
 import {
@@ -46,6 +47,7 @@ router.post("/logout", logout);
 // Current logged-in user (used by the frontend after Google login)
 router.get("/me", authMiddleware, getMe);
 
+router.get("/socket-token", authMiddleware, getSocketToken);
 // =================================
 // GOOGLE OAUTH
 // =================================

@@ -17,26 +17,60 @@ const parseCookies = (cookieHeader = "") => Object.fromEntries(
   }).filter(([key]) => key),
 );
 
-const socketAuthMiddleware = async (socket, next) => {
-  try {
-    const accessToken = parseCookies(socket.handshake.headers.cookie).accessToken;
-    if (!accessToken) return next(new Error("Authentication required"));
+// Allowed browser origins (CLIENT_URL may hold several, comma separated)
+const toOrigin = (url) => {
+  try { return new URL(String(url).trim()).origin; } catch { return null; }
+};
+const allowedOrigins = () => (process.env.CLIENT_URL ?? "")
+  .split(",").map(toOrigin).filter(Boolean);
 
-    if (await redisClient.get(`blacklist:${accessToken}`)) {
-      return next(new Error("Session expired. Please login again"));
-    }
+// Returns the user id for this socket, or throws an Error with a client-safe message.
+// 1) Preferred: short-lived socket token sent in the handshake `auth` payload
+//    (needed because the browser does not send cross-site cookies to this server).
+// 2) Fallback: accessToken cookie (works when frontend and backend share a site, e.g. local dev).
+const authenticateHandshake = async (socket) => {
+  const socketToken = socket.handshake.auth?.token;
 
+  if (typeof socketToken === "string" && socketToken) {
     let decoded;
     try {
-      decoded = jwt.verify(accessToken, process.env.ACCESS_TOKEN_SECRET);
+      decoded = jwt.verify(socketToken, `${process.env.ACCESS_TOKEN_SECRET}:socket`);
     } catch (error) {
-      return next(new Error(error.name === "TokenExpiredError"
+      throw new Error(error.name === "TokenExpiredError"
         ? "Access token expired"
-        : "Invalid access token"));
+        : "Invalid access token");
+    }
+    if (decoded.purpose !== "socket") throw new Error("Invalid access token");
+    return decoded.id;
+  }
+
+  const accessToken = parseCookies(socket.handshake.headers.cookie).accessToken;
+  if (!accessToken) throw new Error("Authentication required");
+
+  if (await redisClient.get(`blacklist:${accessToken}`)) {
+    throw new Error("Session expired. Please login again");
+  }
+
+  try {
+    return jwt.verify(accessToken, process.env.ACCESS_TOKEN_SECRET).id;
+  } catch (error) {
+    throw new Error(error.name === "TokenExpiredError"
+      ? "Access token expired"
+      : "Invalid access token");
+  }
+};
+
+const socketAuthMiddleware = async (socket, next) => {
+  try {
+    let userId;
+    try {
+      userId = await authenticateHandshake(socket);
+    } catch (authError) {
+      return next(authError);
     }
 
     const user = await User.findOne({
-      _id: decoded.id,
+      _id: userId,
       isActive: true,
       deletedAt: null,
     }).select("_id name isActive deletedAt subscription");
@@ -44,17 +78,13 @@ const socketAuthMiddleware = async (socket, next) => {
     if (!user) return next(new Error("User account is unavailable"));
 
     socket.user = user;
-    socket.accessToken = accessToken;
     socket.authCheckedAt = Date.now();
 
-    // Every packet is checked for token revocation. Account status is refreshed
-    // periodically to avoid a database query for every chat event.
+    // Revocation: logout / password change call disconnectUserSockets(), which drops
+    // live sockets immediately. Account status is re-checked periodically here so a
+    // deactivated account is cut off without a database query for every chat event.
     socket.use(async ([event], packetNext) => {
       try {
-        if (await redisClient.get(`blacklist:${socket.accessToken}`)) {
-          return packetNext(new Error("Session revoked"));
-        }
-
         if (Date.now() - socket.authCheckedAt > 30_000) {
           const activeUser = await User.exists({
             _id: socket.user._id,
@@ -90,7 +120,7 @@ const socketAuthMiddleware = async (socket, next) => {
 export const initializeSocket = (httpServer) => {
   io = new Server(httpServer, {
     cors: {
-      origin: process.env.CLIENT_URL,
+      origin: allowedOrigins(),
       credentials: true,
       methods: ["GET", "POST"],
     },

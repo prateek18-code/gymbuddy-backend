@@ -21,7 +21,7 @@ const __dirname = path.dirname(__filename);
 app.set("trust proxy", 1);
 app.set("view engine", "ejs");
 app.set("views", path.join(__dirname, "views"));
-
+app.set("trust proxy", 2);   // Vercel proxy + Render proxy
 // Who may call the API from a browser:
 //  - the frontend(s) in CLIENT_URL (one address, or several separated by commas). A trailing slash is ignored.
 //  - the backend itself. The forgot-password and reset-password pages are served by this server, so their
