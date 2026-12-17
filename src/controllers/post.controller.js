@@ -7,6 +7,7 @@ import asyncHandler from "../utils/asyncHandler.js";
 import { uploadImage, deleteImage } from "../services/imagekit.service.js";
 import { getRelationship, getBlockedUserIds } from "../services/access.service.js";
 import { detectImageType } from "../utils/profileHelpers.js";
+import Comment from "../models/comment.model.js";
 
 const MAX_POSTS_PER_USER = 60;
 const DEFAULT_LIMIT = 12;
@@ -20,6 +21,7 @@ const formatPost = (post, likedSet = new Set()) => ({
   caption: post.caption,
   visibility: post.visibility ?? "public",
   likeCount: post.likeCount ?? 0,
+  commentCount: post.commentCount ?? 0,
   likedByMe: likedSet.has(post._id.toString()),
   createdAt: post.createdAt,
 });

@@ -594,3 +594,209 @@ export const discoverBuddies = async ({
         },
     };
 };
+
+// =================================
+// EVERYONE (Feed tab)
+// =================================
+//
+// The swipe deck only shows people whose preferences match yours both ways and who live
+// inside your distance limit. The Feed is meant to show everybody who is visible, so this
+// skips those filters. Blocked and hidden people are still left out. People you are
+// already connected with (or have a request with) are listed too and marked with
+// `relationship`, so the app can show "Buddy" / "Requested" instead of hiding them.
+
+const EVERYONE_POOL = 500;
+const RELATION_ORDER = { none: 0, request_received: 0, request_sent: 1, connected: 2 };
+
+const looseScore = (currentProfile, candidateProfile, distance) => {
+    let score = 0;
+
+    if (currentProfile.fitnessGoal && currentProfile.fitnessGoal === candidateProfile.fitnessGoal) score += 35;
+    if (currentProfile.experienceLevel && currentProfile.experienceLevel === candidateProfile.experienceLevel) score += 20;
+
+    const mine = currentProfile.workoutType ?? [];
+    if ((candidateProfile.workoutType ?? []).some((type) => mine.includes(type))) score += 30;
+
+    if (distance !== null && distance <= 25) score += 15;
+
+    return score;
+};
+
+export const discoverEveryone = async ({
+    userId,
+    page = DEFAULT_PAGE,
+    limit = DEFAULT_LIMIT,
+}) => {
+
+    page = Number(page);
+    limit = Number(limit);
+
+    if (!Number.isInteger(page) || !Number.isInteger(limit) || page < 1 || limit < 1) {
+        throw new ApiError(400, "Invalid pagination parameters");
+    }
+
+    limit = Math.min(limit, MAX_LIMIT);
+
+    const currentProfile = await Profile.findOne({ userId }).lean();
+
+    if (!currentProfile) {
+        throw new ApiError(404, "Please complete your profile first");
+    }
+
+    // Preferences are optional here: they only improve the match score
+    const currentPreference = await BuddyPreference.findOne({ userId }).lean();
+
+    const me = userId.toString();
+
+    const [blocks, connections, pending, passes] = await Promise.all([
+        Block.find({ $or: [{ blockedBy: userId }, { blockedUser: userId }] })
+            .select("blockedBy blockedUser").lean(),
+        Connection.find({ users: userId, status: "active" }).select("users").lean(),
+        ConnectionRequest.find({ status: "pending", $or: [{ sender: userId }, { receiver: userId }] })
+            .select("sender receiver").lean(),
+        BuddyPass.find({ user: userId }).select("passedUser").lean(),
+    ]);
+
+    const blockedIds = blocks.map((block) =>
+        block.blockedBy.toString() === me ? block.blockedUser : block.blockedBy
+    );
+
+    const connectionByUser = new Map();
+    connections.forEach((connection) => {
+        const other = connection.users.find((id) => id.toString() !== me);
+        if (other) connectionByUser.set(other.toString(), connection._id);
+    });
+
+    const sentTo = new Set();
+    const receivedFrom = new Set();
+    pending.forEach((request) => {
+        if (request.sender.toString() === me) sentTo.add(request.receiver.toString());
+        else receivedFrom.add(request.sender.toString());
+    });
+
+    const passedIds = new Set(passes.map((pass) => pass.passedUser.toString()));
+
+    const connectedIds = [...connectionByUser.keys()];
+
+    // Hidden profiles are still shown to their own buddies
+    const candidateProfiles = await Profile.find({
+        userId: { $nin: [userId, ...blockedIds] },
+        $or: [{ isVisible: { $ne: false } }, { userId: { $in: connectedIds } }],
+    })
+        .sort({ updatedAt: -1 })
+        .limit(EVERYONE_POOL)
+        .lean();
+
+    const candidateUserIds = candidateProfiles.map((profile) => profile.userId);
+
+    const [activeUsers, candidatePreferences] = await Promise.all([
+        User.find({ _id: { $in: candidateUserIds }, isActive: true, deletedAt: null }).select("name").lean(),
+        BuddyPreference.find({ userId: { $in: candidateUserIds } }).lean(),
+    ]);
+
+    const userMap = new Map(activeUsers.map((user) => [user._id.toString(), user]));
+    const preferenceMap = new Map(candidatePreferences.map((item) => [item.userId.toString(), item]));
+
+    const currentCoordinates = currentProfile.location?.coordinates;
+
+    const people = [];
+
+    for (const candidateProfile of candidateProfiles) {
+
+        const candidateId = candidateProfile.userId.toString();
+        const candidateUser = userMap.get(candidateId);
+
+        if (!candidateUser) continue;
+
+        const candidateCoordinates = candidateProfile.location?.coordinates;
+
+        const distance =
+            Array.isArray(currentCoordinates) && currentCoordinates.length === 2 &&
+            Array.isArray(candidateCoordinates) && candidateCoordinates.length === 2
+                ? calculateDistance(currentCoordinates, candidateCoordinates)
+                : null;
+
+        const candidatePreference = preferenceMap.get(candidateId);
+
+        const compatibilityScore =
+            currentPreference && candidatePreference
+                ? calculateCompatibilityScore(
+                    currentProfile,
+                    {
+                        ...currentPreference,
+                        preferredGoals: currentPreference.preferredGoals ?? [],
+                        preferredExperience: currentPreference.preferredExperience ?? [],
+                    },
+                    { ...candidateProfile, workoutType: candidateProfile.workoutType ?? [] },
+                    candidatePreference,
+                    distance
+                )
+                : looseScore(currentProfile, candidateProfile, distance);
+
+        const relationship = connectionByUser.has(candidateId)
+            ? "connected"
+            : sentTo.has(candidateId)
+                ? "request_sent"
+                : receivedFrom.has(candidateId)
+                    ? "request_received"
+                    : "none";
+
+        people.push({
+            userId: candidateProfile.userId,
+            name: candidateUser.name,
+            bio: candidateProfile.bio,
+            profilePhoto: candidateProfile.profilePhoto,
+            gender: candidateProfile.gender,
+            fitnessGoal: candidateProfile.fitnessGoal,
+            experienceLevel: candidateProfile.experienceLevel,
+            workoutType: candidateProfile.workoutType,
+            city: candidateProfile.city || null,
+            passed: passedIds.has(candidateId),
+            relationship,
+            connectionId: connectionByUser.get(candidateId) ?? null,
+
+            gym: {
+                gymName: candidateProfile.gym?.showGymName
+                    ? candidateProfile.gym.gymName
+                    : null,
+            },
+
+            distanceKm: distance !== null ? Number(distance.toFixed(1)) : null,
+
+            compatibilityScore,
+        });
+    }
+
+    people.sort((a, b) => {
+
+        // People you can still connect with come first, existing buddies last
+        const byRelation = RELATION_ORDER[a.relationship] - RELATION_ORDER[b.relationship];
+        if (byRelation !== 0) return byRelation;
+
+        if (b.compatibilityScore !== a.compatibilityScore) {
+            return b.compatibilityScore - a.compatibilityScore;
+        }
+
+        if (a.distanceKm === null) return 1;
+        if (b.distanceKm === null) return -1;
+
+        return a.distanceKm - b.distanceKm;
+    });
+
+    const total = people.length;
+    const totalPages = Math.ceil(total / limit);
+    const startIndex = (page - 1) * limit;
+
+    return {
+        buddies: people.slice(startIndex, startIndex + limit),
+
+        pagination: {
+            page,
+            limit,
+            total,
+            totalPages,
+            hasNextPage: page < totalPages,
+            hasPreviousPage: page > 1,
+        },
+    };
+};

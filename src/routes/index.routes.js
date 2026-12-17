@@ -11,6 +11,7 @@ import notificationRoutes from "./notification.routes.js";
 import accountRoutes from "./account.routes.js";
 import postRoutes from "./post.routes.js";
 import instantRoutes from "./instant.routes.js";
+import conversationRoutes from "./conversation.routes.js";
 
 const router = Router();
 
@@ -26,5 +27,6 @@ router.use("/notifications", notificationRoutes);
 router.use("/account", accountRoutes);
 router.use("/posts", postRoutes);
 router.use("/instants", instantRoutes);
+router.use("/conversations", conversationRoutes);
 
 export default router;

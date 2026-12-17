@@ -40,12 +40,21 @@ const postSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+        // Kept in sync with the Comment collection
+    commentCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
   },
   { timestamps: true },
 );
 
 // A user's posts, newest first
 postSchema.index({ user: 1, createdAt: -1 });
+
+// Posts feed (everyone / connections), newest first
+postSchema.index({ createdAt: -1 });
 
 const Post = mongoose.model("Post", postSchema);
 

@@ -1,10 +1,15 @@
 import mongoose from "mongoose";
-import Connection from "../models/connection.model.js";
-import Block from "../models/block.model.js";
 import Message from "../models/message.model.js";
-import { saveMessage, markMessagesAsRead } from "../services/chat.service.js";
 import { createNotification } from "../services/notification.service.js";
 import { canUseChat } from "../services/entitlement.service.js";
+import {
+  formatMessage,
+  getConversationForConnection,
+  loadConversation,
+  markConversationRead,
+  participantIds,
+  saveConversationMessage,
+} from "../services/conversation.service.js";
 
 const SUBSCRIPTION_REQUIRED = "Subscription required to use chat";
 
@@ -14,33 +19,20 @@ const acknowledge = (callback, payload) => {
   if (typeof callback === "function") callback(payload);
 };
 
-const verifyChatAccess = async (connectionId, userId) => {
-  if (!mongoose.Types.ObjectId.isValid(connectionId)) {
-    throw new Error("Invalid connection ID");
+// Clients send conversationId. Older clients (and buddy links) still send connectionId.
+const resolveConversationId = async (data, userId) => {
+  if (typeof data?.conversationId === "string") {
+    if (!mongoose.Types.ObjectId.isValid(data.conversationId)) throw new Error("Invalid conversation ID");
+    return data.conversationId;
   }
 
-  const connection = await Connection.findOne({
-    _id: connectionId,
-    users: userId,
-    status: "active",
-  });
+  if (typeof data?.connectionId === "string") {
+    if (!mongoose.Types.ObjectId.isValid(data.connectionId)) throw new Error("Invalid connection ID");
+    const conversation = await getConversationForConnection(data.connectionId, userId);
+    return conversation._id.toString();
+  }
 
-  if (!connection) throw new Error("You are not authorized to access this chat");
-
-  const otherUserId = connection.users.find(
-    (id) => id.toString() !== userId.toString(),
-  );
-  if (!otherUserId) throw new Error("Invalid connection");
-
-  const blocked = await Block.exists({
-    $or: [
-      { blockedBy: userId, blockedUser: otherUserId },
-      { blockedBy: otherUserId, blockedUser: userId },
-    ],
-  });
-  if (blocked) throw new Error("Chat is unavailable");
-
-  return otherUserId;
+  throw new Error("Conversation ID is required");
 };
 
 const addConnectedSocket = (userId, socketId) => {
@@ -56,6 +48,13 @@ const removeConnectedSocket = (userId, socketId) => {
   if (current.size === 0) connectedUsers.delete(userId);
 };
 
+const preview = (payload) => {
+  if (payload.kind === "gif") return "sent a GIF";
+  if (payload.kind === "post") return "shared a post";
+  if (payload.kind === "sticker") return `sent a sticker ${payload.content}`;
+  return payload.content.slice(0, 100);
+};
+
 export const registerChatSocketEvents = (io, socket) => {
   const userId = socket.user._id.toString();
   socket.join(`user:${userId}`);
@@ -63,12 +62,15 @@ export const registerChatSocketEvents = (io, socket) => {
 
   socket.on("join_chat", async (data, callback) => {
     try {
-      const { connectionId } = data ?? {};
-      if (typeof connectionId !== "string") throw new Error("Connection ID is required");
       if (!canUseChat(socket.user)) throw new Error(SUBSCRIPTION_REQUIRED);
-      await verifyChatAccess(connectionId, userId);
-      await socket.join(`chat:${connectionId}`);
-      acknowledge(callback, { success: true, message: "Chat room joined successfully" });
+      const conversationId = await resolveConversationId(data, userId);
+      const { conversation } = await loadConversation(conversationId, userId);
+      await socket.join(`chat:${conversation._id}`);
+      acknowledge(callback, {
+        success: true,
+        message: "Chat room joined successfully",
+        data: { conversationId: conversation._id },
+      });
     } catch (error) {
       acknowledge(callback, { success: false, message: error.message });
     }
@@ -76,75 +78,77 @@ export const registerChatSocketEvents = (io, socket) => {
 
   socket.on("send_message", async (data, callback) => {
     try {
-      const { connectionId, content } = data ?? {};
-      if (typeof connectionId !== "string") throw new Error("Connection ID is required");
-      if (typeof content !== "string" || !content.trim()) throw new Error("Message content is required");
-      if (content.trim().length > 2000) throw new Error("Message cannot exceed 2000 characters");
-      if (!socket.rooms.has(`chat:${connectionId}`)) {
+      if (!canUseChat(socket.user)) throw new Error(SUBSCRIPTION_REQUIRED);
+
+      const conversationId = await resolveConversationId(data, userId);
+      if (!socket.rooms.has(`chat:${conversationId}`)) {
         throw new Error("Join the chat before sending messages");
       }
 
-      if (!canUseChat(socket.user)) throw new Error(SUBSCRIPTION_REQUIRED);
-      const receiverId = await verifyChatAccess(connectionId, userId);
-      const message = await saveMessage({
-        connectionId,
+      const { message, conversation, recipientIds } = await saveConversationMessage({
+        conversationId,
         senderId: socket.user._id,
-        content,
+        kind: data?.kind,
+        content: data?.content,
+        attachment: data?.attachment,
       });
 
-      const messageData = {
-        _id: message._id,
-        connectionId: message.connectionId,
-        sender: message.sender,
-        receiver: message.receiver,
-        content: message.content,
-        status: "sent",
-        createdAt: message.createdAt,
-      };
+      const payload = formatMessage(message, socket.user.name);
 
-      io.to(`chat:${connectionId}`).emit("receive_message", messageData);
-      acknowledge(callback, { success: true, data: messageData });
+      io.to(`chat:${conversationId}`).emit("receive_message", payload);
 
-      // Persist notification independently of socket delivery; notification
-      // service catches real-time delivery errors after the DB record is saved.
-      createNotification({
-        recipient: receiverId,
-        sender: socket.user._id,
-        type: "new_message",
-        title: "New Message",
-        message: `${socket.user.name}: ${message.content.slice(0, 100)}`,
-        data: { connectionId, messageId: message._id },
-      }).catch((error) => console.error("Chat notification failed:", error.message));
+      // Inboxes (unread badge, last message line) refresh even if the chat is not open
+      participantIds(conversation).forEach((id) => {
+        io.to(`user:${id}`).emit("conversation_updated", { conversationId });
+      });
+
+      acknowledge(callback, { success: true, data: payload });
+
+      // Saved independently of socket delivery; failures here never fail the send
+      const isRequest = conversation.type === "direct" && conversation.status === "request";
+      const title = conversation.type === "group"
+        ? conversation.name
+        : isRequest ? "New message request" : "New Message";
+
+      recipientIds.forEach((recipient) => {
+        createNotification({
+          recipient,
+          sender: socket.user._id,
+          type: isRequest ? "message_request" : "new_message",
+          title,
+          message: `${socket.user.name}: ${preview(payload)}`,
+          data: {
+            connectionId: conversation.connectionId ?? null,
+            conversationId: conversation._id,
+            messageId: message._id,
+          },
+        }).catch((error) => console.error("Chat notification failed:", error.message));
+      });
     } catch (error) {
       acknowledge(callback, { success: false, message: error.message });
     }
   });
 
-  // Recipient client emits this only after it has received the message.
+  // Recipient client emits this only after it has received the message (direct chats).
   socket.on("ack_message_delivered", async (data, callback) => {
     try {
-      const { messageId, connectionId } = data ?? {};
-      if (!mongoose.Types.ObjectId.isValid(messageId) ||
-          !mongoose.Types.ObjectId.isValid(connectionId)) {
-        throw new Error("Invalid message or connection ID");
-      }
+      const { messageId } = data ?? {};
+      if (!mongoose.Types.ObjectId.isValid(messageId)) throw new Error("Invalid message ID");
 
-      await verifyChatAccess(connectionId, userId);
+      const conversationId = await resolveConversationId(data, userId);
+      await loadConversation(conversationId, userId);
+
       const message = await Message.findOneAndUpdate(
-        {
-          _id: messageId,
-          connectionId,
-          receiver: socket.user._id,
-          status: "sent",
-        },
+        { _id: messageId, receiver: socket.user._id, status: "sent" },
         { $set: { status: "delivered" } },
         { new: true },
       );
 
       if (message) {
-        io.to(`chat:${connectionId}`).emit("message_status", {
+        io.to(`chat:${conversationId}`).emit("message_status", {
           messageId,
-          connectionId,
+          conversationId,
+          connectionId: message.connectionId ?? null,
           status: "delivered",
         });
       }
@@ -156,21 +160,23 @@ export const registerChatSocketEvents = (io, socket) => {
 
   socket.on("mark_messages_read", async (data, callback) => {
     try {
-      const { connectionId } = data ?? {};
-      if (typeof connectionId !== "string") throw new Error("Connection ID is required");
-      if (!socket.rooms.has(`chat:${connectionId}`)) throw new Error("Join the chat first");
+      const conversationId = await resolveConversationId(data, userId);
+      if (!socket.rooms.has(`chat:${conversationId}`)) throw new Error("Join the chat first");
 
-      const result = await markMessagesAsRead({
-        connectionId,
+      const { modifiedCount, conversation } = await markConversationRead({
+        conversationId,
         userId: socket.user._id,
       });
 
-      io.to(`chat:${connectionId}`).emit("messages_read", {
-        connectionId,
+      io.to(`chat:${conversationId}`).emit("messages_read", {
+        conversationId,
+        connectionId: conversation.connectionId ?? null,
         readBy: userId,
-        modifiedCount: result.modifiedCount,
+        modifiedCount,
       });
-      acknowledge(callback, { success: true, data: result });
+      io.to(`user:${userId}`).emit("conversation_updated", { conversationId });
+
+      acknowledge(callback, { success: true, data: { modifiedCount } });
     } catch (error) {
       acknowledge(callback, { success: false, message: error.message });
     }
